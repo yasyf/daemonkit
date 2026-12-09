@@ -88,7 +88,7 @@ jobs:
       - name: Build every consumer against the daemonkit tree
         working-directory: daemonkit
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           ./scripts/fleet-build.sh 2>&1 | tee "$RUNNER_TEMP/fleet-build.log"
           status=${PIPESTATUS[0]}
           {
