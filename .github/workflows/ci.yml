@@ -5,19 +5,24 @@ name: CI
 on:
   push:
     branches: [main]
+  # Weekly, but the monthly job below lets only the first Monday through.
   schedule:
     - cron: "7 8 * * 1"
+  # Labelling a PR `macos` runs the macOS legs on it, and every later push to
+  # it runs them too.
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
   workflow_call:
 
-# The slow macOS legs run only on the schedule, a dispatch and a tag, so
-# superseded PR and main-push runs cancel. The schedule keys on its own group
-# so a push never cancels the weekly macOS run, and a tag run is never
-# cancelled (ccn af9889a).
+# The slow macOS legs run only on demand (a dispatch, a `macos` PR label),
+# monthly and on a tag, so superseded PR and main-push runs cancel. The
+# schedule keys on its own group so a push never cancels the monthly macOS run,
+# a label's run keys on its own so it never cancels the PR's push run, and a
+# tag run is never cancelled (ccn af9889a).
 concurrency:
-  group: ci-${{ github.event_name == 'schedule' && 'schedule-' || '' }}${{ github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'schedule-' || '' }}${{ github.event.action == 'labeled' && 'labeled-' || '' }}${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'schedule' }}
 
 permissions:
@@ -52,9 +57,25 @@ jobs:
   # full minute on its own runner. Each step runs even when one before it
   # failed, so a red job still reports every gate. Not on the weekly schedule:
   # main's tree already passed these on its PR.
+  # The schedule fires every Monday; the macOS legs run only on the first one
+  # of the month. A cron cannot say "first Monday" (day-of-month and
+  # day-of-week OR together), so this one-step Linux job does.
+  monthly:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+    steps:
+      - id: due
+        run: |
+          if [ "$(date -u +%-d)" -le 7 ]; then due=true; else due=false; fi
+          echo "first Monday of the month: ${due}"
+          echo "due=${due}" >> "$GITHUB_OUTPUT"
+
   static:
     needs: pr-tested
-    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && github.event_name != 'schedule' }}
+    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && github.event_name != 'schedule' && github.event.action != 'labeled' }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -120,8 +141,8 @@ jobs:
         run: govulncheck ./...
 
   test:
-    needs: pr-tested
-    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && (contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) || startsWith(github.ref, 'refs/tags/')) }}
+    needs: [pr-tested, monthly]
+    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || needs.monthly.outputs.due == 'true' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos'))) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     strategy:
@@ -155,7 +176,7 @@ jobs:
   # SO_PEERCRED, and supervisor paths execute nowhere else.
   test-linux:
     needs: pr-tested
-    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && github.event_name != 'schedule' }}
+    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && github.event_name != 'schedule' && github.event.action != 'labeled' }}
     runs-on: ubuntu-latest
     timeout-minutes: 6
     env:
@@ -179,8 +200,8 @@ jobs:
   # One Swift job (macOS minutes bill 10x); macos-26 pinned — its image ships
   # the Xcode 26.x / Swift 6.2 toolchain Package.swift needs.
   swift:
-    needs: pr-tested
-    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && (contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) || startsWith(github.ref, 'refs/tags/')) }}
+    needs: [pr-tested, monthly]
+    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || needs.monthly.outputs.due == 'true' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos'))) }}
     runs-on: macos-26
     timeout-minutes: 6
     steps:

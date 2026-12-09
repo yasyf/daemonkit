@@ -1,8 +1,12 @@
 name: Mixed era
 
-# macOS only, so it never runs per PR or per push: weekly, on dispatch, and on
-# every tag through release.yml's mixed-era-tag call.
+# macOS only, so it never runs per PR or per push: on demand (a dispatch, or a
+# PR labelled `macos`), on the first Monday of the month, and on every tag
+# through release.yml's mixed-era-tag call.
 on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   schedule:
     - cron: "37 8 * * 1"
   workflow_dispatch:
@@ -10,13 +14,31 @@ on:
 
 concurrency:
   group: mixed-era-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  # The schedule fires every Monday; the macOS leg runs only on the first one
+  # of the month. A cron cannot say "first Monday" (day-of-month and
+  # day-of-week OR together), so this one-step Linux job does.
+  monthly:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+    steps:
+      - id: due
+        run: |
+          if [ "$(date -u +%-d)" -le 7 ]; then due=true; else due=false; fi
+          echo "first Monday of the month: ${due}"
+          echo "due=${due}" >> "$GITHUB_OUTPUT"
+
   mixed-era:
+    needs: monthly
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || needs.monthly.outputs.due == 'true' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos'))) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 6
     strategy:
