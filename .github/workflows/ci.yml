@@ -1,19 +1,24 @@
 name: CI
 
+# A tag no longer triggers CI directly: release.yml calls this workflow on the
+# tagged commit, so the release gates on the exact tree without waiting on a run.
 on:
   push:
     branches: [main]
-    tags: ["v0.*"]
   schedule:
-    - cron: "7 8 * * *"
+    - cron: "7 8 * * 1"
   pull_request:
     branches: [main]
+  workflow_dispatch:
+  workflow_call:
 
-# PRs only: cancel-in-progress on main repeatedly killed the slow swift job
-# mid-run, leaving commits with no CI verdict (ccn af9889a).
+# The slow macOS legs run only on the schedule, a dispatch and a tag, so
+# superseded PR and main-push runs cancel. The schedule keys on its own group
+# so a push never cancels the weekly macOS run, and a tag run is never
+# cancelled (ccn af9889a).
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'schedule' && 'schedule-' || '' }}${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'schedule' }}
 
 permissions:
   contents: read
@@ -21,7 +26,28 @@ permissions:
 # Timeouts kill a wedged test in minutes instead of GitHub's 6-hour cap
 # (ccn af9889a).
 jobs:
+  # A push to main whose tree a passing PR run already tested skips the suite.
+  pr-tested:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      tested: ${{ steps.gate.outputs.tested }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/actions
+      - id: gate
+        uses: ./.github/actions/pr-tested
+        with:
+          workflow: ci.yml
+
   source-release-contract:
+    needs: pr-tested
+    if: needs.pr-tested.outputs.tested != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -30,8 +56,10 @@ jobs:
         run: ./scripts/release-check.sh --tree
 
   codegen:
+    needs: pr-tested
+    if: needs.pr-tested.outputs.tested != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
@@ -42,9 +70,10 @@ jobs:
         run: ./scripts/check-codegen.sh
 
   test:
-    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    needs: pr-tested
+    if: needs.pr-tested.outputs.tested != 'true' && (contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) || startsWith(github.ref, 'refs/tags/'))
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
@@ -77,8 +106,10 @@ jobs:
   # The linux half, run natively: the /proc, pidfd, ptrace-suspended spawn,
   # SO_PEERCRED, and supervisor paths execute nowhere else.
   test-linux:
+    needs: pr-tested
+    if: needs.pr-tested.outputs.tested != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 6
     env:
       # RLIMIT_NPROC counts every thread of the uid on linux, and the harness
       # sizes its cap from a process count, so the default headroom is reached
@@ -100,8 +131,10 @@ jobs:
   # The declared boundary of what builds on linux, gated in both directions.
   # Cross-compiles, so it costs a linux runner nothing to enumerate darwin too.
   portable:
+    needs: pr-tested
+    if: needs.pr-tested.outputs.tested != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
@@ -116,8 +149,10 @@ jobs:
   # minutes 10x.
   lint:
     name: lint (${{ matrix.goos }})
+    needs: pr-tested
+    if: needs.pr-tested.outputs.tested != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 4
     strategy:
       fail-fast: false
       matrix:
@@ -142,8 +177,10 @@ jobs:
 
   vuln:
     name: vuln (${{ matrix.goos }})
+    needs: pr-tested
+    if: needs.pr-tested.outputs.tested != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 4
     strategy:
       fail-fast: false
       matrix:
@@ -163,15 +200,16 @@ jobs:
           cache: true
       - name: govulncheck
         run: |
-          GOOS= GOARCH= go install golang.org/x/vuln/cmd/govulncheck@latest
+          env -u GOOS -u GOARCH go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
 
   # One Swift job (macOS minutes bill 10x); macos-26 pinned — its image ships
   # the Xcode 26.x / Swift 6.2 toolchain Package.swift needs.
   swift:
-    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    needs: pr-tested
+    if: needs.pr-tested.outputs.tested != 'true' && (contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) || startsWith(github.ref, 'refs/tags/'))
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
