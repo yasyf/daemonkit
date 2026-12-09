@@ -1,24 +1,24 @@
 name: Mixed era
 
+# macOS only, so it never runs per PR or per push: weekly, on dispatch, and on
+# every tag through release.yml's mixed-era-tag call.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  schedule:
+    - cron: "37 8 * * 1"
+  workflow_dispatch:
   workflow_call:
 
 concurrency:
   group: mixed-era-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 permissions:
   contents: read
 
 jobs:
   mixed-era:
-    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 6
     strategy:
       fail-fast: false
       matrix:

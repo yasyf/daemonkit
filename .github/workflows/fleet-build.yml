@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: fleet-build-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
@@ -20,13 +20,24 @@ permissions:
 jobs:
   # The matrix is ci/fleet-refs.txt read through the script, so the fleet set is
   # declared once: a consumer added there gets a leg without an edit here.
+  # A push to main whose tree a passing PR run already built skips the fleet.
   fleet-set:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     outputs:
       repos: ${{ steps.repos.outputs.repos }}
+      tested: ${{ steps.gate.outputs.tested }}
     steps:
       - uses: actions/checkout@v7
+
+      - id: gate
+        uses: ./.github/actions/pr-tested
+        with:
+          workflow: fleet-build.yml
 
       - name: List the fleet set
         id: repos
@@ -38,8 +49,9 @@ jobs:
   fleet-build:
     name: fleet-build (${{ matrix.repo }})
     needs: fleet-set
+    if: needs.fleet-set.outputs.tested != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:

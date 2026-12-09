@@ -7,10 +7,13 @@ on:
 permissions:
   actions: read
   contents: write
+  # ci.yml and fleet-build.yml's pr-tested gate reads PRs; it reports false on a tag.
+  pull-requests: read
 
 jobs:
   verify-tag-on-main:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -19,39 +22,19 @@ jobs:
       - name: Verify exact source release contract
         run: ./scripts/release-check.sh "${GITHUB_REF_NAME}"
 
-  verify-main-gates:
+  # The release gates on every main gate run against the tagged commit itself,
+  # in this run, instead of a job that sat in `gh run watch` on main's push runs.
+  ci-tag:
     needs: verify-tag-on-main
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require every main gate to be green for the tagged commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          require_workflow() {
-            local workflow="$1"
-            local run_id
-            run_id="$(gh run list \
-              --repo "${GITHUB_REPOSITORY}" \
-              --workflow "$workflow" \
-              --commit "${GITHUB_SHA}" \
-              --event push \
-              --limit 20 \
-              --json databaseId,headBranch,headSha \
-              --jq 'map(select(.headBranch == "main" and .headSha == "'"${GITHUB_SHA}"'")) | .[0].databaseId // empty')"
-            if [[ -z "$run_id" ]]; then
-              echo "no main push $workflow run exists for ${GITHUB_SHA}" >&2
-              exit 1
-            fi
-            gh run watch "$run_id" --repo "${GITHUB_REPOSITORY}" --exit-status
-          }
-          require_workflow CI
-          require_workflow Guides
-          require_workflow "Export census"
-          require_workflow "Docs drift"
-          require_workflow "Mixed era"
-          require_workflow "Fleet build"
+    uses: ./.github/workflows/ci.yml
+
+  docs-drift-tag:
+    needs: verify-tag-on-main
+    uses: ./.github/workflows/docs-drift.yml
+
+  export-census-tag:
+    needs: verify-tag-on-main
+    uses: ./.github/workflows/export-census.yml
 
   mixed-era-tag:
     needs: verify-tag-on-main
@@ -63,8 +46,9 @@ jobs:
     secrets: inherit
 
   release:
-    needs: [verify-tag-on-main, verify-main-gates, mixed-era-tag, fleet-build-tag]
+    needs: [verify-tag-on-main, ci-tag, docs-drift-tag, export-census-tag, mixed-era-tag, fleet-build-tag]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

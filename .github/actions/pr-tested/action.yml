@@ -1,0 +1,41 @@
+name: PR already tested this tree
+description: >-
+  On a push to main, reports tested=true when the pushed commit's tree equals
+  the head tree of a merged PR whose pull_request run of the named workflow
+  passed, so the push run can skip re-running the suite. Any other event, a
+  direct push, a PR merged while behind main, or any API error reports false,
+  and the caller runs everything.
+inputs:
+  workflow:
+    description: The calling workflow's file name, e.g. ci.yml
+    required: true
+outputs:
+  tested:
+    description: "'true' when a passing PR run already covered this exact tree"
+    value: ${{ steps.check.outputs.tested }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        WORKFLOW: ${{ inputs.workflow }}
+      run: |
+        set -uo pipefail
+        tested=false
+        if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+          tree="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq .commit.tree.sha 2>/dev/null || true)"
+          heads="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[] | select(.merged_at != null) | .head.sha' 2>/dev/null || true)"
+          for head in $heads; do
+            head_tree="$(gh api "repos/$GITHUB_REPOSITORY/commits/$head" --jq .commit.tree.sha 2>/dev/null || true)"
+            [[ -n "$tree" && "$head_tree" == "$tree" ]] || continue
+            passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW/runs?event=pull_request&head_sha=$head&status=success&per_page=1" --jq .total_count 2>/dev/null || echo 0)"
+            if [[ "$passed" =~ ^[1-9] ]]; then
+              tested=true
+              echo "::notice title=push run skipped::tree $tree is PR head $head, whose $WORKFLOW pull_request run passed"
+              break
+            fi
+          done
+        fi
+        echo "tested=$tested" >>"$GITHUB_OUTPUT"
