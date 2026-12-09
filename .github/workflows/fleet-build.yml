@@ -74,10 +74,11 @@ jobs:
           cache: false
 
       # One cache for the whole fleet. restore-keys lets a run whose consumers
-      # moved since the last save start from the newest warm one instead of
-      # downloading every module again.
+      # moved since the last save start from the newest warm one; the save step
+      # runs even when a consumer is red, which a plain actions/cache skips.
       - name: Restore the fleet's Go caches
-        uses: actions/cache@v6
+        id: cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/go/pkg/mod
@@ -102,3 +103,12 @@ jobs:
             echo "- :x: \`${repo}\`" >>"$GITHUB_STEP_SUMMARY"
           done
           exit "$status"
+
+      - name: Save the fleet's Go caches
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ steps.cache.outputs.cache-primary-key }}
