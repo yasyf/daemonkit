@@ -1,10 +1,12 @@
 name: Fleet build
 
+# PRs and tags only: a PR merge's tree is the one its PR run built, and
+# release.yml calls this on every tag, so a main push re-ran the whole fleet
+# for nothing (the pr-tested skip needed a PASSING PR fleet run).
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
   workflow_call:
 
 concurrency:
@@ -15,51 +17,19 @@ permissions:
   contents: read
 
 # Compiles every consumer against this tree via a generated go.work overlay, so
-# a breaking surface change goes red before a release exists. One leg per
-# consumer: a break names its own consumer in the checks list.
+# a breaking surface change goes red before a release exists. One job builds
+# the whole fleet: each consumer was 20-50 s of work billed as a full minute on
+# a runner of its own. A break still names its consumer: an error annotation
+# per failed consumer, the script's table and compiler errors in the log, and
+# the failed set in the step summary.
 jobs:
-  # The matrix is ci/fleet-refs.txt read through the script, so the fleet set is
-  # declared once: a consumer added there gets a leg without an edit here.
-  # A push to main whose tree a passing PR run already built skips the fleet.
-  fleet-set:
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: read
-    outputs:
-      repos: ${{ steps.repos.outputs.repos }}
-      tested: ${{ steps.gate.outputs.tested }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - id: gate
-        uses: ./.github/actions/pr-tested
-        with:
-          workflow: fleet-build.yml
-
-      - name: List the fleet set
-        id: repos
-        run: |
-          set -euo pipefail
-          repos="$(./scripts/fleet-build.sh --list | jq -Rsc 'split("\n") | map(select(length > 0))')"
-          echo "repos=$repos" >>"$GITHUB_OUTPUT"
-
   fleet-build:
-    name: fleet-build (${{ matrix.repo }})
-    needs: fleet-set
-    if: needs.fleet-set.outputs.tested != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        repo: ${{ fromJSON(needs.fleet-set.outputs.repos) }}
+    timeout-minutes: 20
     # daemonkit is macOS-only, so its consumers cross-compile here rather than
-    # billing macOS minutes across every leg of the fleet. Which platforms a leg
-    # cross-compiles for is the consumer's own declaration in ci/fleet-refs.txt,
-    # which the script reads; GOARCH is the fleet's shipped arch throughout.
+    # billing macOS minutes. Which platforms a consumer cross-compiles for is
+    # its own declaration in ci/fleet-refs.txt, which the script reads; GOARCH
+    # is the fleet's shipped arch throughout.
     env:
       CGO_ENABLED: "0"
       GOARCH: arm64
@@ -69,74 +39,66 @@ jobs:
         with:
           path: daemonkit
 
-      # Both halves of the gate read ci/fleet-refs.txt through the script, so a
-      # leg pointed at a migration branch checks out the tree it then builds.
-      - name: Resolve the ref ${{ matrix.repo }} builds
-        id: ref
-        working-directory: daemonkit
-        run: |
-          set -euo pipefail
-          ref="$(./scripts/fleet-build.sh --ref ${{ matrix.repo }})"
-          echo "ref=$ref" >>"$GITHUB_OUTPUT"
-
+      # The fleet set and each consumer's ref are ci/fleet-refs.txt read through
+      # the script, so a consumer added there is built without an edit here, and
+      # a consumer pointed at a migration branch checks out the tree it builds.
+      # Every cone peer is itself a fleet consumer at its declared ref, so one
+      # checkout per consumer covers every consumer's cone too.
       # FLEET_TOKEN reaches private consumers; GITHUB_TOKEN covers the public
-      # ones. A denied checkout fails the leg: a release gates on this build,
-      # so a consumer that never compiled must not report green.
-      - name: Check out ${{ matrix.repo }}
-        id: consumer
-        continue-on-error: true
-        uses: actions/checkout@v7
-        with:
-          repository: yasyf/${{ matrix.repo }}
-          ref: ${{ steps.ref.outputs.ref }}
-          token: ${{ secrets.FLEET_TOKEN || secrets.GITHUB_TOKEN }}
-          path: ${{ matrix.repo }}
-          persist-credentials: false
-
-      - name: Report an unreachable consumer
-        if: steps.consumer.outcome != 'success'
-        run: |
-          echo "::warning title=fleet-build failed ${{ matrix.repo }}::checkout of yasyf/${{ matrix.repo }} was denied — this consumer was NOT built against daemonkit. Grant a FLEET_TOKEN with read access to it."
-          echo "### :warning: fleet-build failed \`${{ matrix.repo }}\`" >>"$GITHUB_STEP_SUMMARY"
-          echo "Checkout was denied, so this consumer was not compiled against daemonkit." >>"$GITHUB_STEP_SUMMARY"
-          exit 1
-
-      # A consumer that also sits on a migrating peer — cc-interact, cc-notes,
-      # fusekit, synckit — otherwise resolves it from its published tag, so the
-      # leg measures a peer nobody can fix here and reports its break as
-      # daemonkit's. The cone is intersected with the fleet set, so every peer
-      # named here has a ci/fleet-refs.txt ref of its own; it joins the same
-      # go.work at that ref, and one the token cannot reach falls back to its
-      # tag, loudly.
-      - name: Check out the fleet substrate ${{ matrix.repo }} sits on
+      # ones. A denied checkout fails that consumer (the script finds no
+      # checkout), because a release gates on this build and a consumer that
+      # never compiled must not report green; as another consumer's cone peer
+      # it falls back to the published tag, loudly.
+      - name: Check out every fleet consumer at its declared ref
         working-directory: daemonkit
         env:
           FLEET_TOKEN: ${{ secrets.FLEET_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          peers="$(./scripts/fleet-build.sh --cone "${{ matrix.repo }}")"
-          for peer in $peers; do
-            ref="$(./scripts/fleet-build.sh --ref "$peer")"
+          for repo in $(./scripts/fleet-build.sh --list); do
+            ref="$(./scripts/fleet-build.sh --ref "$repo")"
             if git clone --quiet --depth 1 --branch "$ref" \
-              "https://x-access-token:${FLEET_TOKEN}@github.com/yasyf/$peer" \
-              "${GITHUB_WORKSPACE}/$peer"; then
-              git -C "${GITHUB_WORKSPACE}/$peer" remote set-url origin "https://github.com/yasyf/$peer"
-              echo "cone: $peer at $ref"
+              "https://x-access-token:${FLEET_TOKEN}@github.com/yasyf/$repo" \
+              "${GITHUB_WORKSPACE}/$repo"; then
+              git -C "${GITHUB_WORKSPACE}/$repo" remote set-url origin "https://github.com/yasyf/$repo"
+              echo "checked out $repo at $ref ($(git -C "${GITHUB_WORKSPACE}/$repo" rev-parse --short HEAD))"
             else
-              echo "::warning title=fleet-build could not reach $peer::${{ matrix.repo }} builds against the published $peer rather than its tree, so a break in that peer reads as daemonkit's."
+              echo "::warning title=fleet-build could not reach $repo::checkout of yasyf/$repo was denied: it is NOT built against daemonkit, and a consumer whose cone holds it builds its published tag. Grant a FLEET_TOKEN with read access to it."
+              echo "### :warning: checkout of \`$repo\` was denied" >>"$GITHUB_STEP_SUMMARY"
             fi
           done
 
       - uses: actions/setup-go@v6
         with:
           go-version-file: daemonkit/go.mod
-          # A consumer whose module sits in a subdirectory — cc-skills builds
-          # plugins/codex — keeps its go.sum there, and `**` matches zero path
-          # segments, so one pattern covers both layouts.
-          cache-dependency-path: |
-            daemonkit/go.sum
-            ${{ matrix.repo }}/**/go.sum
+          cache: false
 
-      - name: Build ${{ matrix.repo }} against the daemonkit tree
+      # One cache for the whole fleet. restore-keys lets a run whose consumers
+      # moved since the last save start from the newest warm one instead of
+      # downloading every module again.
+      - name: Restore the fleet's Go caches
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: fleet-build-go-${{ hashFiles('daemonkit/go.mod', '**/go.sum') }}
+          restore-keys: fleet-build-go-
+
+      - name: Build every consumer against the daemonkit tree
         working-directory: daemonkit
-        run: ./scripts/fleet-build.sh --only ${{ matrix.repo }}
+        run: |
+          set -uo pipefail
+          ./scripts/fleet-build.sh 2>&1 | tee "$RUNNER_TEMP/fleet-build.log"
+          status=${PIPESTATUS[0]}
+          {
+            echo "### fleet-build"
+            echo
+            tail -n 3 "$RUNNER_TEMP/fleet-build.log" | grep '^fleet-build:' || true
+            echo
+          } >>"$GITHUB_STEP_SUMMARY"
+          for repo in $(awk '$1 ~ /^FAIL/ { print $2 }' "$RUNNER_TEMP/fleet-build.log"); do
+            echo "::error title=fleet-build failed ${repo}::${repo} does not build against this daemonkit tree; its compiler errors are in this step's log under ---- ${repo} ----"
+            echo "- :x: \`${repo}\`" >>"$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"

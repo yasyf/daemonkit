@@ -27,7 +27,10 @@ permissions:
 # (ccn af9889a).
 jobs:
   # A push to main whose tree a passing PR run already tested skips the suite.
+  # Only a branch push can be one, so the gate runs (and bills) only there; on
+  # every other event it is skipped and the jobs below run, hence !cancelled().
   pr-tested:
+    if: github.event_name == 'push' && github.ref_type == 'branch'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -45,33 +48,80 @@ jobs:
         with:
           workflow: ci.yml
 
-  source-release-contract:
+  # Every static gate in one Linux job: each was 10-40 s of work billed as a
+  # full minute on its own runner. Each step runs even when one before it
+  # failed, so a red job still reports every gate. Not on the weekly schedule:
+  # main's tree already passed these on its PR.
+  static:
     needs: pr-tested
-    if: needs.pr-tested.outputs.tested != 'true'
+    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 2
-    steps:
-      - uses: actions/checkout@v7
-      - name: Verify source-only release contract
-        run: ./scripts/release-check.sh --tree
-
-  codegen:
-    needs: pr-tested
-    if: needs.pr-tested.outputs.tested != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
+      - name: Verify source-only release contract
+        if: ${{ !cancelled() }}
+        run: ./scripts/release-check.sh --tree
       - name: Frame codec drift gate
+        if: ${{ !cancelled() }}
         run: ./scripts/check-codegen.sh
+      # The declared boundary of what builds on linux, gated in both directions.
+      # Cross-compiles, so it costs a linux runner nothing to enumerate darwin too.
+      - name: Portable subset gate
+        if: ${{ !cancelled() }}
+        run: ./scripts/portable-gate.sh
+      - name: Check the package table against the tree
+        if: ${{ !cancelled() }}
+        run: ./scripts/gen-package-table.sh --check
+      # The census parses every GOOS lane itself, so one runner covers the
+      # darwin-only exports too.
+      - name: Check the exported surface against ci/exported.txt
+        if: ${{ !cancelled() }}
+        run: ./scripts/export-census.sh
+      # Static analysis type-checks the tree, so it runs once per platform;
+      # GOOS/GOARCH keep both on this linux runner instead of billing macOS
+      # minutes 10x.
+      - name: Install golangci-lint
+        if: ${{ !cancelled() }}
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+          install-only: true
+      - name: golangci-lint (darwin)
+        if: ${{ !cancelled() }}
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+        run: golangci-lint run
+      - name: golangci-lint (linux)
+        if: ${{ !cancelled() }}
+        env:
+          GOOS: linux
+          GOARCH: amd64
+        run: golangci-lint run
+      - name: Install govulncheck
+        if: ${{ !cancelled() }}
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: govulncheck (darwin)
+        if: ${{ !cancelled() }}
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+        run: govulncheck ./...
+      - name: govulncheck (linux)
+        if: ${{ !cancelled() }}
+        env:
+          GOOS: linux
+          GOARCH: amd64
+        run: govulncheck ./...
 
   test:
     needs: pr-tested
-    if: needs.pr-tested.outputs.tested != 'true' && (contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) || startsWith(github.ref, 'refs/tags/'))
+    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && (contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) || startsWith(github.ref, 'refs/tags/')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     strategy:
@@ -98,8 +148,6 @@ jobs:
           go vet -tags dke2e ./deploy
       - name: Test (race, via the process-cap harness)
         run: ./scripts/test.sh -race ./...
-      - name: Python tool tree durability work counters
-        run: ./scripts/test.sh -v ./artifact -run '^TestSyncTreeBatchesDriveBarriers$'
       - name: Build (pure)
         run: CGO_ENABLED=0 go build ./...
 
@@ -107,7 +155,7 @@ jobs:
   # SO_PEERCRED, and supervisor paths execute nowhere else.
   test-linux:
     needs: pr-tested
-    if: needs.pr-tested.outputs.tested != 'true'
+    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 6
     env:
@@ -128,86 +176,11 @@ jobs:
       - name: Build (pure)
         run: CGO_ENABLED=0 go build ./...
 
-  # The declared boundary of what builds on linux, gated in both directions.
-  # Cross-compiles, so it costs a linux runner nothing to enumerate darwin too.
-  portable:
-    needs: pr-tested
-    if: needs.pr-tested.outputs.tested != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Portable subset gate
-        run: ./scripts/portable-gate.sh
-
-  # Static analysis type-checks the tree, so it runs once per platform.
-  # GOOS/GOARCH keep both on a cheap linux runner instead of billing macOS
-  # minutes 10x.
-  lint:
-    name: lint (${{ matrix.goos }})
-    needs: pr-tested
-    if: needs.pr-tested.outputs.tested != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 4
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - goos: darwin
-            goarch: arm64
-          - goos: linux
-            goarch: amd64
-    env:
-      GOOS: ${{ matrix.goos }}
-      GOARCH: ${{ matrix.goarch }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.14.0
-
-  vuln:
-    name: vuln (${{ matrix.goos }})
-    needs: pr-tested
-    if: needs.pr-tested.outputs.tested != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 4
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - goos: darwin
-            goarch: arm64
-          - goos: linux
-            goarch: amd64
-    env:
-      GOOS: ${{ matrix.goos }}
-      GOARCH: ${{ matrix.goarch }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: govulncheck
-        run: |
-          env -u GOOS -u GOARCH go install golang.org/x/vuln/cmd/govulncheck@latest
-          govulncheck ./...
-
   # One Swift job (macOS minutes bill 10x); macos-26 pinned — its image ships
   # the Xcode 26.x / Swift 6.2 toolchain Package.swift needs.
   swift:
     needs: pr-tested
-    if: needs.pr-tested.outputs.tested != 'true' && (contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) || startsWith(github.ref, 'refs/tags/'))
+    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && (contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) || startsWith(github.ref, 'refs/tags/')) }}
     runs-on: macos-26
     timeout-minutes: 6
     steps:

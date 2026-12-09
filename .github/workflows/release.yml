@@ -7,7 +7,7 @@ on:
 permissions:
   actions: read
   contents: write
-  # ci.yml and fleet-build.yml's pr-tested gate reads PRs; it reports false on a tag.
+  # ci.yml's pr-tested gate reads PRs; it is skipped on a tag.
   pull-requests: read
 
 jobs:
@@ -24,17 +24,10 @@ jobs:
 
   # The release gates on every main gate run against the tagged commit itself,
   # in this run, instead of a job that sat in `gh run watch` on main's push runs.
+  # ci.yml's static job carries the docs-drift and export-census gates.
   ci-tag:
     needs: verify-tag-on-main
     uses: ./.github/workflows/ci.yml
-
-  docs-drift-tag:
-    needs: verify-tag-on-main
-    uses: ./.github/workflows/docs-drift.yml
-
-  export-census-tag:
-    needs: verify-tag-on-main
-    uses: ./.github/workflows/export-census.yml
 
   mixed-era-tag:
     needs: verify-tag-on-main
@@ -46,7 +39,7 @@ jobs:
     secrets: inherit
 
   release:
-    needs: [verify-tag-on-main, ci-tag, docs-drift-tag, export-census-tag, mixed-era-tag, fleet-build-tag]
+    needs: [verify-tag-on-main, ci-tag, mixed-era-tag, fleet-build-tag]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
