@@ -53,10 +53,6 @@ jobs:
         with:
           workflow: ci.yml
 
-  # Every static gate in one Linux job: each was 10-40 s of work billed as a
-  # full minute on its own runner. Each step runs even when one before it
-  # failed, so a red job still reports every gate. Not on the weekly schedule:
-  # main's tree already passed these on its PR.
   # The schedule fires every Monday; the macOS legs run only on the first one
   # of the month. A cron cannot say "first Monday" (day-of-month and
   # day-of-week OR together), so this one-step Linux job does.
@@ -73,11 +69,50 @@ jobs:
           echo "first Monday of the month: ${due}"
           echo "due=${due}" >> "$GITHUB_OUTPUT"
 
-  static:
+  test:
+    needs: [pr-tested, monthly]
+    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || needs.monthly.outputs.due == 'true' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos'))) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        # The macOS half. linux has its own job below: it vets no darwin-only
+        # surface and its harness cap is sized differently.
+        os: [macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Vet
+        run: go vet ./...
+
+      - name: Vet (out-of-suite e2e)
+        # No surface here is reached by ./... — _e2e is underscore-skipped and the
+        # deploy half is tag-gated — so without this they rot until someone runs
+        # the script.
+        run: |
+          go vet ./_e2e
+          go vet -tags dke2e ./deploy
+      - name: Test (race, via the process-cap harness)
+        run: ./scripts/test.sh -race ./...
+      - name: Build (pure)
+        run: CGO_ENABLED=0 go build ./...
+
+  # The linux half, run natively: the /proc, pidfd, ptrace-suspended spawn,
+  # SO_PEERCRED, and supervisor paths execute nowhere else.
+  test-linux:
     needs: pr-tested
     if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && github.event_name != 'schedule' && github.event.action != 'labeled' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 14
+    env:
+      # RLIMIT_NPROC counts every thread of the uid on linux, and the harness
+      # sizes its cap from a process count, so the default headroom is reached
+      # by the race-instrumented suite's own threads.
+      TEST_NPROC_HEADROOM: "4000"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
@@ -139,62 +174,11 @@ jobs:
           GOOS: linux
           GOARCH: amd64
         run: govulncheck ./...
-
-  test:
-    needs: [pr-tested, monthly]
-    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || needs.monthly.outputs.due == 'true' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos'))) }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
-    strategy:
-      fail-fast: false
-      matrix:
-        # The macOS half. linux has its own job below: it vets no darwin-only
-        # surface and its harness cap is sized differently.
-        os: [macos-latest]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Vet
-        run: go vet ./...
-
-      - name: Vet (out-of-suite e2e)
-        # No surface here is reached by ./... — _e2e is underscore-skipped and the
-        # deploy half is tag-gated — so without this they rot until someone runs
-        # the script.
-        run: |
-          go vet ./_e2e
-          go vet -tags dke2e ./deploy
       - name: Test (race, via the process-cap harness)
+        if: ${{ !cancelled() }}
         run: ./scripts/test.sh -race ./...
       - name: Build (pure)
-        run: CGO_ENABLED=0 go build ./...
-
-  # The linux half, run natively: the /proc, pidfd, ptrace-suspended spawn,
-  # SO_PEERCRED, and supervisor paths execute nowhere else.
-  test-linux:
-    needs: pr-tested
-    if: ${{ !cancelled() && needs.pr-tested.outputs.tested != 'true' && github.event_name != 'schedule' && github.event.action != 'labeled' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 6
-    env:
-      # RLIMIT_NPROC counts every thread of the uid on linux, and the harness
-      # sizes its cap from a process count, so the default headroom is reached
-      # by the race-instrumented suite's own threads.
-      TEST_NPROC_HEADROOM: "4000"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Vet
-        run: go vet ./...
-      - name: Test (race, via the process-cap harness)
-        run: ./scripts/test.sh -race ./...
-      - name: Build (pure)
+        if: ${{ !cancelled() }}
         run: CGO_ENABLED=0 go build ./...
 
   # One Swift job (macOS minutes bill 10x); macos-26 pinned — its image ships
