@@ -24,7 +24,7 @@ jobs:
 
   # The release gates on every main gate run against the tagged commit itself,
   # in this run, instead of a job that sat in `gh run watch` on main's push runs.
-  # ci.yml's static job carries the docs-drift and export-census gates.
+  # ci.yml's test-linux job carries the docs-drift and export-census gates.
   ci-tag:
     needs: verify-tag-on-main
     uses: ./.github/workflows/ci.yml

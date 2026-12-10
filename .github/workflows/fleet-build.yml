@@ -6,6 +6,14 @@ name: Fleet build
 on:
   pull_request:
     branches: [main]
+    paths:
+      - '**.go'
+      - '!**_test.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'ci/fleet-refs.txt'
+      - 'scripts/fleet-build.sh'
+      - '.github/workflows/fleet-build.yml'
   workflow_dispatch:
   workflow_call:
 
