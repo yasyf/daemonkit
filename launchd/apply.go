@@ -426,11 +426,20 @@ func (c applier) settle(ctx context.Context, subject string, once func() launchc
 }
 
 // loadOnce runs one bootout → enable → bootstrap → kickstart pass and returns
-// the classified outcome that stopped it, or the successful kickstart.
+// the classified outcome that stopped it, or the successful kickstart. A
+// bootout that removed a loaded job returns before launchd has finished tearing
+// it down, and a bootstrap racing that teardown fails with the aggregate exit
+// 5, so the pass waits until launchd reports the label gone before it
+// bootstraps.
 func (c applier) loadOnce(ctx context.Context, agent Agent, path string) launchctlResult {
 	bootout := c.launchctl(ctx, "bootout", serviceTarget(agent.Label))
 	if !bootout.settled() {
 		return bootout
+	}
+	if bootout.kind == launchctlLoaded {
+		if gone := c.awaitGone(ctx, agent.Label); gone.kind != launchctlNotLoaded && gone.kind != launchctlLoaded {
+			return gone
+		}
 	}
 	if enable := c.launchctl(ctx, "enable", serviceTarget(agent.Label)); enable.fail() != nil {
 		return enable
@@ -439,6 +448,25 @@ func (c applier) loadOnce(ctx context.Context, agent Agent, path string) launchc
 		return bootstrap
 	}
 	return c.launchctl(ctx, "kickstart", serviceTarget(agent.Label))
+}
+
+// awaitGone polls `launchctl print` until launchd reports the label not loaded,
+// backing off like settle. It returns the last observation: a still-loaded job
+// after the final attempt is left for the bootstrap to refuse in its own words.
+func (c applier) awaitGone(ctx context.Context, label string) launchctlResult {
+	delay := bootstrapBaseDelay
+	var outcome launchctlResult
+	for attempt := 1; attempt <= bootstrapAttempts; attempt++ {
+		outcome = c.launchctl(ctx, "print", serviceTarget(label))
+		if outcome.kind != launchctlLoaded || attempt == bootstrapAttempts {
+			return outcome
+		}
+		if err := c.wait(ctx, delay); err != nil {
+			return launchctlResult{verb: "print", kind: launchctlUnknown, out: err.Error(), cause: err}
+		}
+		delay *= 2
+	}
+	return outcome
 }
 
 func (c applier) launchctl(ctx context.Context, args ...string) launchctlResult {
