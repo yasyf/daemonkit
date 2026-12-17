@@ -33,6 +33,14 @@ func (r *recorder) run(_ context.Context, _ string, args ...string) (string, int
 	if r.refuse {
 		return args[0] + " failed: 1: Operation not permitted", 1, launchctlErr(1)
 	}
+	if args[0] == "bootout" {
+		wasLoaded := r.loaded
+		r.loaded = false
+		if !wasLoaded {
+			return "Boot-out failed: 3: No such process", launchctlNotLoadedExit, launchctlErr(launchctlNotLoadedExit)
+		}
+		return "", 0, nil
+	}
 	if args[0] == "print" && !r.loaded {
 		return "Could not find service", launchctlNotLoadedExit, launchctlErr(launchctlNotLoadedExit)
 	}
@@ -94,6 +102,60 @@ func TestReloadRetriesOnlyInFlux(t *testing.T) {
 				t.Fatalf("bootstrap attempts = %d, want %d", attempts, test.wantAttempts)
 			}
 		})
+	}
+}
+
+func TestReloadWaitsForARunningJobToBeGoneBeforeBootstrapping(t *testing.T) {
+	var verbs []string
+	prints := 0
+	var waits []time.Duration
+	run := func(_ context.Context, _ string, args ...string) (string, int, error) {
+		verbs = append(verbs, args[0])
+		if args[0] == "print" {
+			prints++
+			if prints < 3 {
+				return "", 0, nil
+			}
+			return "Could not find service", launchctlNotLoadedExit, launchctlErr(launchctlNotLoadedExit)
+		}
+		return "", 0, nil
+	}
+	wait := func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		return nil
+	}
+	c := applier{run: run, wait: wait}
+	if err := c.reload(context.Background(), Agent{Label: "com.example.worker"}, "/x.plist"); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	want := []string{"bootout", "print", "print", "print", "enable", "bootstrap", "kickstart"}
+	if !slices.Equal(verbs, want) {
+		t.Fatalf("verbs = %v, want %v", verbs, want)
+	}
+	if wantWaits := []time.Duration{bootstrapBaseDelay, 2 * bootstrapBaseDelay}; !slices.Equal(waits, wantWaits) {
+		t.Fatalf("waits = %v, want %v", waits, wantWaits)
+	}
+}
+
+func TestReloadFailsAtOnceOnAnAggregateBootstrapRefusal(t *testing.T) {
+	var verbs []string
+	run := func(_ context.Context, _ string, args ...string) (string, int, error) {
+		verbs = append(verbs, args[0])
+		switch args[0] {
+		case "print":
+			return "Could not find service", launchctlNotLoadedExit, launchctlErr(launchctlNotLoadedExit)
+		case "bootstrap":
+			return "Bootstrap failed: 5: Input/output error", launchctlAggregateExit, launchctlErr(launchctlAggregateExit)
+		}
+		return "", 0, nil
+	}
+	c := applier{run: run, wait: noWait}
+	err := c.reload(context.Background(), Agent{Label: "com.example.worker"}, "/x.plist")
+	if err == nil || !strings.Contains(err.Error(), "Input/output error") {
+		t.Fatalf("reload err = %v, want the exit 5 refusal", err)
+	}
+	if want := []string{"bootout", "print", "enable", "bootstrap"}; !slices.Equal(verbs, want) {
+		t.Fatalf("verbs = %v, want %v", verbs, want)
 	}
 }
 
@@ -206,6 +268,7 @@ func TestApplyRetriesOnlyAnInFluxKickstart(t *testing.T) {
 
 func TestApplyInstallsAndReloadsAnAgentThatIsNotAlreadyExactAndLoaded(t *testing.T) {
 	reload := []string{"bootout", "enable", "bootstrap", "kickstart"}
+	reloadLoaded := []string{"bootout", "print", "enable", "bootstrap", "kickstart"}
 	tests := []struct {
 		name      string
 		loaded    bool
@@ -216,7 +279,7 @@ func TestApplyInstallsAndReloadsAnAgentThatIsNotAlreadyExactAndLoaded(t *testing
 			name:      "no plist at the label",
 			loaded:    true,
 			onDisk:    func(*testing.T, string, Agent) {},
-			wantVerbs: reload,
+			wantVerbs: reloadLoaded,
 		},
 		{
 			name:   "the plist drifted",
@@ -226,7 +289,7 @@ func TestApplyInstallsAndReloadsAnAgentThatIsNotAlreadyExactAndLoaded(t *testing
 				drifted.Args = []string{"stale"}
 				installPlist(t, dir, drifted)
 			},
-			wantVerbs: reload,
+			wantVerbs: reloadLoaded,
 		},
 		{
 			name:   "the plist is exact but launchd does not know the label",
